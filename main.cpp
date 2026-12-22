@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #ifdef USE_RAYLIB
+#include <future>
 #include <raylib.h>
 #endif
 
@@ -181,17 +182,21 @@ const Result& bestResult(const std::vector<Result>& results) {
     });
 }
 
+void writeDiskTable(std::ostream& out, const Result& result) {
+    out << result.name << '\n' << std::left
+        << std::setw(16) << "Stop" << std::setw(12) << "Track" << "Seek\n";
+    for (const Stop& stop : result.stops) {
+        out << std::setw(16) << stop.label << std::setw(12) << stop.track << stop.distance << '\n';
+    }
+    out << "Total head movement: " << result.total << " tracks\n";
+}
+
 void printResults(const Disk& disk, const std::vector<Result>& results) {
     std::cout << "\nTracks 0-" << disk.lastTrack << " | Head at " << disk.head
               << " | Direction " << disk.direction << '\n';
     for (const Result& result : results) {
-        std::cout << '\n' << result.name << '\n' << std::left
-                  << std::setw(16) << "Stop" << std::setw(12) << "Track" << "Seek\n";
-        for (const Stop& stop : result.stops) {
-            std::cout << std::setw(16) << stop.label << std::setw(12) << stop.track
-                      << stop.distance << '\n';
-        }
-        std::cout << "Total head movement: " << result.total << " tracks\n";
+        std::cout << '\n';
+        writeDiskTable(std::cout, result);
     }
 
     std::cout << "\nComparison\n";
@@ -430,7 +435,12 @@ void demonstrateChildren(const std::vector<Job>& jobs) {
     }
 }
 
-void runCpu(const std::vector<Job>& jobs, int quantum) {
+struct Metric {
+    std::string label;
+    double value;
+};
+
+std::vector<Metric> runCpu(const std::vector<Job>& jobs, int quantum) {
     demonstrateChildren(jobs);
     OrderedScheduler fcfs(Policy::FCFS), sjf(Policy::SJF), priority(Policy::Priority);
     OrderedScheduler ljf(Policy::LJF), lrtf(Policy::LRTF);
@@ -468,9 +478,11 @@ void runCpu(const std::vector<Job>& jobs, int quantum) {
 
     std::cout << "\nCPU comparison\n" << std::setw(16) << "Algorithm" << std::setw(12) << "Avg TAT"
               << std::setw(12) << "Avg WT" << "Switches\n";
+    std::vector<Metric> averageWaiting;
     for (const Row& row : comparison) {
         std::cout << std::setw(16) << row.name << std::setw(12) << row.turnaround
                   << std::setw(12) << row.waiting << row.switches << '\n';
+        averageWaiting.push_back({row.name, row.waiting});
     }
     auto best = std::min_element(comparison.begin(), comparison.end(), [](const Row& a, const Row& b) {
         return a.waiting < b.waiting;
@@ -479,6 +491,7 @@ void runCpu(const std::vector<Job>& jobs, int quantum) {
               << best->waiting << ").\n"
               << "Starvation risk with continuing arrivals: SJF, Priority, LJF and LRTF.\n"
               << "Switch count includes direct changes from one job to another.\n";
+    return averageWaiting;
 }
 
 // A partition fills from left to right. Its unused tail stays a free hole.
@@ -523,8 +536,9 @@ void printMemoryMap(const std::vector<Partition>& partitions) {
     std::cout << '\n';
 }
 
-void runMemory(const std::vector<Job>& jobs, const std::string& path) {
+std::vector<Metric> runMemory(const std::vector<Job>& jobs, const std::string& path) {
     const std::vector<Partition> original = readPartitions(path);
+    std::vector<Metric> largestHoles;
     for (const std::string method : {"Best Fit", "Worst Fit", "Next Fit"}) {
         std::vector<Partition> partitions = original;
         std::vector<int> unallocated;
@@ -569,7 +583,9 @@ void runMemory(const std::vector<Job>& jobs, const std::string& path) {
             largest = std::max(largest, partition.free);
         }
         std::cout << "\nTotal free: " << totalFree << " KB | Largest hole: " << largest << " KB\n";
+        largestHoles.push_back({method, static_cast<double>(largest)});
     }
+    return largestHoles;
 }
 
 // The two deadlock exercises use the same work-vector scan.
@@ -1032,7 +1048,7 @@ long long countInParallel(const ThreadSettings& settings, bool protectedUpdate) 
     return counter.load(std::memory_order_relaxed);
 }
 
-void runThreads(const std::vector<Job>& jobs, const std::string& path) {
+std::vector<Metric> runThreads(const std::vector<Job>& jobs, const std::string& path) {
     ThreadSettings settings = readThreadSettings(path);
     runSpooler(jobs, settings);
     runProcessTable(jobs, settings);
@@ -1044,79 +1060,365 @@ void runThreads(const std::vector<Job>& jobs, const std::string& path) {
               << std::setw(25) << "Without mutex" << std::setw(13) << expected << unprotected << '\n'
               << std::setw(25) << "With mutex" << std::setw(13) << expected << protectedCount << '\n';
     if (protectedCount != expected) throw std::runtime_error("Protected counter failed.");
+    return {{"Expected", static_cast<double>(expected)},
+            {"Without mutex", static_cast<double>(unprotected)},
+            {"With mutex", static_cast<double>(protectedCount)}};
 }
 
 #ifdef USE_RAYLIB
-void showDiskGraph(const Disk& disk, const std::vector<Result>& results) {
-    const Color ink = {26, 39, 51, 255};
-    const Color paper = {245, 247, 248, 255};
-    const Color teal = {0, 108, 105, 255};
-    const Color guide = {201, 211, 218, 255};
-    const int left = 92, right = 754, top = 230, bottom = 520;
-    const int keys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR};
-    int selected = 0;
+namespace gui {
+const Color ink = {26, 39, 51, 255};
+const Color paper = {245, 247, 248, 255};
+const Color teal = {0, 108, 105, 255};
+const Color muted = {69, 91, 104, 255};
+const Color guide = {220, 229, 233, 255};
+const Color tint = {230, 243, 241, 255};
+const Color warning = {157, 68, 24, 255};
 
-    InitWindow(820, 610, "NIIT-OS | Disk Scheduling");
+enum Page { Home, Cpu, Threads, Deadlock, Memory, DiskPage, Automation };
+const char* titles[] = {"Overview", "CPU scheduling", "Threads", "Deadlock", "Memory", "Disk scheduling", "Automation"};
+const char* descriptions[] = {
+    "",
+    "Six schedulers, Gantt charts and real child processes.",
+    "Bounded buffer, process table and shared counter.",
+    "Banker's requests, deadlock detection and victim selection.",
+    "Best Fit, Worst Fit and Next Fit on dynamic partitions.",
+    "Compare head movement across four policies.",
+    "Build, run every lab module and record the Linux checks."
+};
+
+struct Output {
+    std::string text;
+    std::vector<Metric> metrics;
+    bool complete = false;
+    bool failed = false;
+};
+
+bool hit(Rectangle area) {
+    return IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(GetMousePosition(), area);
+}
+
+bool button(Rectangle area, const char* label, bool primary = false) {
+    bool hover = CheckCollisionPointRec(GetMousePosition(), area);
+    DrawRectangleRounded(area, 0.19f, 6, primary ? teal : (hover ? guide : WHITE));
+    DrawText(label, static_cast<int>(area.x) + 13, static_cast<int>(area.y + (area.height - 17) / 2),
+             17, primary ? WHITE : ink);
+    return hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+void runAutomation(const std::string& jobsPath) {
+    // The temporary directory is native Linux storage, including when the app lives on /mnt/e.
+    char folder[] = "/tmp/niit-os-logs.XXXXXX";
+    if (!mkdtemp(folder)) throw std::system_error(errno, std::generic_category(), "mkdtemp");
+    std::cout << "Log directory: " << folder << "\n\n";
+    const char* path = jobsPath.c_str();
+    pid_t child = fork();
+    if (child < 0) throw std::system_error(errno, std::generic_category(), "fork");
+    if (child == 0) {
+        execl("/bin/bash", "bash", "run_all.sh", path, folder, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    int status = 0;
+    pid_t result;
+    do {
+        result = waitpid(child, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) throw std::system_error(errno, std::generic_category(), "waitpid");
+
+    std::ifstream errors(std::string(folder) + "/errors.log");
+    if (errors.peek() != EOF) {
+        std::cout << "Errors and warnings\n" << errors.rdbuf() << '\n';
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        throw std::runtime_error("run_all.sh failed. See the log directory above.");
+    }
+    std::ifstream summary(std::string(folder) + "/summary.txt");
+    std::ifstream automation(std::string(folder) + "/automation.log");
+    if (!summary || !automation) throw std::runtime_error("Could not read the automation logs.");
+    std::cout << "Average waiting times (ascending)\n" << summary.rdbuf()
+              << "\nProcess lifecycle and permissions\n" << automation.rdbuf();
+}
+
+Output runPage(Page page, const std::vector<Job>& jobs, const std::string& path,
+               const std::string& folder, int quantum) {
+    std::ostringstream log;
+    Output output;
+    // Only one module runs at a time. The GUI thread does not write to std::cout.
+    struct RestoreOutput {
+        std::streambuf* buffer;
+        ~RestoreOutput() { std::cout.rdbuf(buffer); }
+    } restore{std::cout.rdbuf(log.rdbuf())};
+    try {
+        switch (page) {
+            case Cpu: output.metrics = runCpu(jobs, quantum); break;
+            case Threads: output.metrics = runThreads(jobs, folder + "threads.txt"); break;
+            case Deadlock: runBanker(folder + "banker.txt"); runDetection(folder + "detection.txt"); break;
+            case Memory: output.metrics = runMemory(jobs, folder + "memory.txt"); break;
+            case Automation: runAutomation(path); break;
+            default: break;
+        }
+    } catch (const std::exception& error) {
+        log << "\nError: " << error.what() << '\n';
+        output.failed = true;
+    }
+    output.text = log.str();
+    output.complete = true;
+    return output;
+}
+
+void drawMetrics(Page page, const std::vector<Metric>& values) {
+    const int x = 248, y = 158;
+    const char* label = page == Cpu ? "Average waiting time"
+                       : page == Threads ? "Counter increments" : "Largest free hole (KB)";
+    DrawRectangleRounded({x, y, 844, 159}, 0.08f, 6, WHITE);
+    DrawText(label, x + 18, y + 13, 18, ink);
+    double maxValue = 1;
+    double minValue = values.front().value;
+    for (const Metric& value : values) {
+        maxValue = std::max(maxValue, value.value);
+        minValue = std::min(minValue, value.value);
+    }
+
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        int column = static_cast<int>(i) / 3;
+        int row = static_cast<int>(i) % 3;
+        int left = x + 18 + column * 410;
+        int yy = y + 48 + row * 34;
+        const Metric& item = values[i];
+        int trackWidth = values.size() > 3 ? 189 : 570;
+        int width = static_cast<int>(trackWidth * item.value / maxValue);
+        bool highlighted = page != Cpu || item.value == minValue;
+        DrawText(item.label.c_str(), left, yy, 16, ink);
+        DrawRectangle(left + 130, yy + 3, trackWidth, 11, tint);
+        DrawRectangle(left + 130, yy + 3, width, 11, highlighted ? teal : muted);
+        DrawText(TextFormat(page == Cpu ? "%.2f" : "%.0f", item.value), left + 141 + trackWidth,
+                 yy, 15, muted);
+    }
+}
+
+void drawOutput(const std::vector<std::string>& lines, int top, int& scroll) {
+    const Rectangle area = {248, static_cast<float>(top), 844, static_cast<float>(678 - top)};
+    DrawRectangleRounded(area, 0.08f, 6, WHITE);
+    DrawText("Results", 266, top + 13, 18, ink);
+    const int visible = static_cast<int>(area.height - 50) / 18;
+    int maxScroll = std::max(0, static_cast<int>(lines.size()) - visible);
+    if (CheckCollisionPointRec(GetMousePosition(), area)) {
+        scroll -= static_cast<int>(GetMouseWheelMove()) * 3;
+    }
+    if (IsKeyPressed(KEY_PAGE_UP)) scroll -= visible;
+    if (IsKeyPressed(KEY_PAGE_DOWN)) scroll += visible;
+    if (IsKeyPressed(KEY_HOME)) scroll = 0;
+    if (IsKeyPressed(KEY_END)) scroll = maxScroll;
+    scroll = std::clamp(scroll, 0, maxScroll);
+
+    for (int i = 0; i < visible && scroll + i < static_cast<int>(lines.size()); ++i) {
+        const std::string& line = lines[scroll + i];
+        Color color = muted;
+        if (line.find("DENIED") != std::string::npos || line.find("Error:") != std::string::npos ||
+            line.find("fragmentation") != std::string::npos) color = warning;
+        if (line.find("GRANTED") != std::string::npos || line.find("Recommendation") != std::string::npos) {
+            color = teal;
+        }
+        // Fixed-width cells keep the existing result tables aligned.
+        for (std::size_t j = 0; j < line.size(); ++j) {
+            if (line[j] != ' ') {
+                DrawTextCodepoint(GetFontDefault(), static_cast<unsigned char>(line[j]),
+                                  {266.0f + 8.4f * j, top + 39.0f + 18.0f * i}, 14, color);
+            }
+        }
+    }
+    if (maxScroll > 0) {
+        DrawText(TextFormat("%d-%d / %d", scroll + 1, std::min(scroll + visible, static_cast<int>(lines.size())),
+                            static_cast<int>(lines.size())), 973, top + 15, 14, muted);
+        int rail = visible * 18;
+        int thumb = std::max(12, rail * visible / static_cast<int>(lines.size()));
+        DrawRectangle(1077, top + 39, 4, rail, guide);
+        DrawRectangle(1077, top + 39 + scroll * (rail - thumb) / maxScroll, 4, thumb, teal);
+    }
+}
+
+std::vector<std::string> wrapOutput(const std::string& text) {
+    std::vector<std::string> lines;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        // The results panel fits 95 monospace cells on each row.
+        for (std::size_t i = 0; i < line.size(); i += 95) lines.push_back(line.substr(i, 95));
+        if (line.empty() && !lines.empty()) lines.emplace_back();
+    }
+    return lines;
+}
+
+void drawDisk(const Disk& disk, const std::vector<Result>& results, int& selected) {
+    DrawText(TextFormat("Head %d  /  %s  /  tracks 0-%d", disk.head, disk.direction.c_str(), disk.lastTrack),
+             249, 112, 15, muted);
+    const int keys[] = {KEY_ONE, KEY_TWO, KEY_THREE, KEY_FOUR};
+    for (int i = 0; i < 4; ++i) {
+        Rectangle tab = {248.0f + i * 213.0f, 142, 205, 46};
+        std::string label = results[i].name + "   /   " + std::to_string(results[i].total);
+        if (button(tab, label.c_str(), i == selected) || IsKeyPressed(keys[i])) selected = i;
+    }
+
+    DrawRectangleRounded({248, 201, 844, 294}, 0.07f, 6, WHITE);
+    const int left = 291, right = 1022, top = 259, bottom = 447;
+    const Result& result = results[selected];
+    auto xForTrack = [&](int track) { return left + static_cast<float>(track) / disk.lastTrack * (right - left); };
+    DrawText("Track position", 266, 215, 18, ink);
+    int tickCount = std::min(4, disk.lastTrack);
+    for (int i = 0; i <= tickCount; ++i) {
+        int track = static_cast<int>(1LL * disk.lastTrack * i / tickCount);
+        int x = static_cast<int>(xForTrack(track));
+        DrawLine(x, top, x, bottom, guide);
+        DrawText(TextFormat("%d", track), x - 5, 240, 14, muted);
+    }
+
+    Vector2 previous = {xForTrack(disk.head), static_cast<float>(top)};
+    DrawCircleV(previous, 5, teal);
+    DrawText("Start", static_cast<int>(previous.x) + 7, top - 4, 14, ink);
+    for (std::size_t i = 0; i < result.stops.size(); ++i) {
+        const Stop& stop = result.stops[i];
+        float y = top + (bottom - top) * static_cast<float>(i + 1) / result.stops.size();
+        Vector2 point = {xForTrack(stop.track), y};
+        DrawLineEx(previous, point, 2, teal);
+        DrawCircleV(point, 4, stop.label.front() == 'P' ? teal : ORANGE);
+        if (result.stops.size() <= 16) {
+            int x = static_cast<int>(point.x);
+            int width = MeasureText(stop.label.c_str(), 14);
+            x = x + width + 10 < 1078 ? x + 7 : x - width - 7;
+            DrawText(stop.label.c_str(), x, static_cast<int>(y) - 6, 14, ink);
+        }
+        previous = point;
+    }
+    const Result& best = bestResult(results);
+    DrawText(TextFormat("Lowest movement: %s (%lld tracks)", best.name.c_str(), best.total),
+             266, 467, 16, teal);
+}
+
+void editQuantum(std::string& quantum, bool& focused) {
+    Rectangle field = {803, 109, 112, 37};
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) focused = hit(field);
+    if (focused) {
+        int code = GetCharPressed();
+        while (code > 0) {
+            if (code >= '0' && code <= '9' && quantum.size() < 6) quantum += static_cast<char>(code);
+            code = GetCharPressed();
+        }
+        if (IsKeyPressed(KEY_BACKSPACE) && !quantum.empty()) quantum.pop_back();
+        if (IsKeyPressed(KEY_ENTER)) focused = false;
+    }
+    DrawText("RR quantum", 696, 120, 16, muted);
+    DrawRectangleRounded(field, 0.19f, 6, focused ? tint : WHITE);
+    DrawText(quantum.c_str(), 816, 119, 17, ink);
+}
+
+void showLab(const Disk& disk, const std::vector<Result>& diskResults, const std::vector<Job>& jobs,
+             const std::string& path, const std::string& folder) {
+    SetConfigFlags(FLAG_WINDOW_HIGHDPI);
+    InitWindow(1120, 700, "NIIT-OS Simulator");
     SetTargetFPS(60);
+
+    Page active = Home, runningPage = Home;
+    std::array<Output, 7> output;
+    std::array<std::vector<std::string>, 7> lines;
+    std::future<Output> pending;
+    std::string quantum = "3";
+    bool quantumFocused = false;
+    int scroll = 0, selectedDisk = 0, lastDisk = -1;
+
+    auto select = [&](Page page) {
+        if (active != page) {
+            active = page;
+            scroll = 0;
+            quantumFocused = false;
+        }
+    };
+    auto start = [&] {
+        if (pending.valid()) return;
+        int q = quantum.empty() ? 0 : std::stoi(quantum);
+        if (active == Cpu && q < 1) {
+            output[Cpu] = {"Enter a positive Round Robin quantum.", {}, true, true};
+            lines[Cpu] = wrapOutput(output[Cpu].text);
+            return;
+        }
+        runningPage = active;
+        pending = std::async(std::launch::async, [&, page = active, q] {
+            return runPage(page, jobs, path, folder, q);
+        });
+        scroll = 0;
+    };
+
     while (!WindowShouldClose()) {
+        if (pending.valid() && pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            output[runningPage] = pending.get();
+            lines[runningPage] = wrapOutput(output[runningPage].text);
+        }
         BeginDrawing();
         ClearBackground(paper);
-        DrawText("Disk scheduling", 36, 28, 32, ink);
-        DrawText(TextFormat("Tracks 0-%d   |   Head starts at %d   |   Direction: %s",
-                            disk.lastTrack, disk.head, disk.direction.c_str()), 36, 73, 18, ink);
+        DrawRectangle(0, 0, 222, 700, guide);
+        DrawRectangle(0, 0, 222, 97, teal);
+        DrawText("NIIT-OS", 23, 21, 29, WHITE);
+        DrawText("Operating Systems Lab", 24, 58, 15, WHITE);
+        DrawText("F1-F6   Open module", 22, 618, 14, muted);
+        DrawText("Esc       Close", 22, 643, 14, muted);
 
-        for (int i = 0; i < 4; ++i) {
-            Rectangle button = {36.0f + i * 190.0f, 110, 174, 52};
-            if (IsKeyPressed(keys[i]) || (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) &&
-                CheckCollisionPointRec(GetMousePosition(), button))) {
-                selected = i;
+        const int shortcuts[] = {0, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6};
+        for (int i = Home; i <= Automation; ++i) {
+            if (button({14, 120.0f + i * 53.0f, 194, 42}, titles[i], i == active) ||
+                (i != Home && IsKeyPressed(shortcuts[i]))) {
+                select(static_cast<Page>(i));
             }
-            DrawRectangleRec(button, i == selected ? teal : guide);
-            DrawText(TextFormat("%d  %s", i + 1, results[i].name.c_str()),
-                     static_cast<int>(button.x) + 12, 118, 18, i == selected ? WHITE : ink);
-            DrawText(TextFormat("%lld tracks", results[i].total),
-                     static_cast<int>(button.x) + 12, 139, 14, i == selected ? WHITE : ink);
         }
 
-        DrawText("Track position", left, 181, 17, ink);
-        for (int i = 0; i <= 4; ++i) {
-            int x = left + (right - left) * i / 4;
-            int track = static_cast<int>(1LL * disk.lastTrack * i / 4);
-            DrawLine(x, top, x, bottom, guide);
-            DrawText(TextFormat("%d", track), x - 8, 206, 15, ink);
-        }
-
-        const Result& result = results[selected];
-        auto xForTrack = [&](int track) {
-            return left + static_cast<float>(track) / disk.lastTrack * (right - left);
-        };
-        Vector2 previous = {xForTrack(disk.head), static_cast<float>(top)};
-        DrawCircleV(previous, 5, teal);
-        DrawText("Start", static_cast<int>(previous.x) + 8, top - 4, 14, ink);
-
-        // Each row is the next stop. Sideways movement shows seek distance.
-        for (std::size_t i = 0; i < result.stops.size(); ++i) {
-            const Stop& stop = result.stops[i];
-            float y = top + (bottom - top) * static_cast<float>(i + 1) / result.stops.size();
-            Vector2 point = {xForTrack(stop.track), y};
-            bool boundary = stop.label.front() != 'P';
-            DrawLineEx(previous, point, 2, teal);
-            DrawCircleV(point, 4, boundary ? ORANGE : teal);
-            if (result.stops.size() <= 16) {
-                int x = static_cast<int>(point.x);
-                int width = MeasureText(stop.label.c_str(), 14);
-                x = x + width + 10 < 808 ? x + 8 : x - width - 8;
-                DrawText(stop.label.c_str(), x, static_cast<int>(y) - 6, 14, ink);
+        DrawText(active == Home ? "Operating systems lab" : titles[active], 248, 35, 37, ink);
+        if (active == Home) {
+            DrawText(TextFormat("%zu jobs loaded. Choose a module to run.", jobs.size()), 249, 85, 18, muted);
+            for (int i = Cpu; i <= Automation; ++i) {
+                int x = 248 + ((i - 1) % 2) * 429;
+                int y = 134 + ((i - 1) / 2) * 149;
+                Rectangle card = {static_cast<float>(x), static_cast<float>(y), 414, 129};
+                bool hover = CheckCollisionPointRec(GetMousePosition(), card);
+                DrawRectangleRounded(card, 0.08f, 8, hover ? tint : WHITE);
+                DrawText(titles[i], x + 19, y + 25, 23, teal);
+                DrawText(descriptions[i], x + 19, y + 68, 14, muted);
+                if (hit(card)) select(static_cast<Page>(i));
             }
-            previous = point;
+        } else {
+            DrawText(descriptions[active], 249, 85, 18, muted);
+            if (active == DiskPage) {
+                drawDisk(disk, diskResults, selectedDisk);
+                if (selectedDisk != lastDisk) {
+                    std::ostringstream table;
+                    writeDiskTable(table, diskResults[selectedDisk]);
+                    lines[DiskPage] = wrapOutput(table.str());
+                    lastDisk = selectedDisk;
+                    scroll = 0;
+                }
+                drawOutput(lines[DiskPage], 505, scroll);
+            } else {
+                if (active == Cpu) editQuantum(quantum, quantumFocused);
+                bool clicked = button({932, 109, 160, 37}, active == Automation ? "Run all checks" : "Run module",
+                                      !pending.valid());
+                bool firstRun = !output[active].complete && active != Automation;
+                if (clicked || IsKeyPressed(KEY_ENTER) || (firstRun && !pending.valid())) start();
+                if (pending.valid() && runningPage == active) {
+                    DrawText("Running...", 249, 119, 16, teal);
+                } else if (output[active].complete) {
+                    DrawText(output[active].failed ? "Run failed" : "Run complete", 249, 119, 16,
+                             output[active].failed ? warning : teal);
+                } else if (active == Automation) {
+                    DrawText("Runs with the sample quantum of 3.", 249, 119, 16, muted);
+                }
+                if (!output[active].metrics.empty()) drawMetrics(active, output[active].metrics);
+                int top = output[active].metrics.empty() ? 159 : 328;
+                drawOutput(lines[active], top, scroll);
+            }
         }
-        const Result& best = bestResult(results);
-        DrawText(TextFormat("Lowest movement: %s (%lld tracks)", best.name.c_str(), best.total),
-                 36, 562, 19, teal);
         EndDrawing();
     }
     CloseWindow();
+    if (pending.valid()) pending.wait();
 }
+}  // namespace gui
 #endif
 
 int main(int argc, char* argv[]) {
@@ -1137,12 +1439,13 @@ int main(int argc, char* argv[]) {
     if (!readJobs(path, disk, jobs)) return 1;
 
     const std::vector<Result> results = scheduleDisk(disk, jobs);
+#ifdef USE_RAYLIB
+    gui::showLab(disk, results, jobs, path, folder);
+    return 0;
+#else
     std::string choice;
     while (true) {
         std::cout << "\nNIIT-OS Simulator\n1. Disk scheduling\n";
-#ifdef USE_RAYLIB
-        std::cout << "2. View disk head movement\n";
-#endif
         std::cout << "3. CPU scheduling and child processes\n4. Threads and synchronization\n"
                   << "5. Deadlock avoidance, detection and recovery\n6. Memory allocation\n"
                   << "0. Exit\nChoice: ";
@@ -1150,10 +1453,6 @@ int main(int argc, char* argv[]) {
         try {
             if (choice == "1") {
                 printResults(disk, results);
-#ifdef USE_RAYLIB
-            } else if (choice == "2") {
-                showDiskGraph(disk, results);
-#endif
             } else if (choice == "3") {
                 std::cout << "Round Robin quantum: ";
                 std::string line, extra;
@@ -1179,4 +1478,5 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
+#endif
 }
